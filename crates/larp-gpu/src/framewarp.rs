@@ -1132,9 +1132,13 @@ impl ConsumedInput {
     }
 }
 
-pub(crate) fn publish_view(view: Option<View>, c: ConsumedInput) {
+pub(crate) fn publish_view(view: Option<(View, ConsumedInput)>, current: impl FnOnce() -> bool) {
     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
-    tracker.latest = view.map(|v| (v, c));
+    // A recorder from before a stop must not set or clear a newer pose.
+    // Validate after taking the same lock as the newer publication.
+    if current() {
+        tracker.latest = view;
+    }
 }
 
 /// A submitted miss reached presentation. An abandoned recording or an

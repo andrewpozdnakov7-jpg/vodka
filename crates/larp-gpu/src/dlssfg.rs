@@ -821,7 +821,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     });
     let cut = pending_input(epoch, title_list, Some(inputs));
     if let Some((view, consumed)) = warp {
-        crate::framewarp::publish_view(view.filter(|_| !cut), consumed);
+        crate::framewarp::publish_view(view.filter(|_| !cut).map(|view| (view, consumed)), || {
+            INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch
+        });
     }
 }
 
@@ -839,7 +841,9 @@ fn missed_upscale_for(epoch: u64, title_list: Option<This>) {
         pending_input(epoch, title_list, None);
     }
     if crate::framewarp::active() {
-        crate::framewarp::publish_view(None, crate::framewarp::snapshot_consumed());
+        crate::framewarp::publish_view(None, || {
+            INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch
+        });
     }
 }
 
