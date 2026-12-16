@@ -455,7 +455,7 @@ const DEFAULT_LEAD_MS: u32 = 60;
 /// Upper bound for `LARP_AUDIO_BUFFER_MS` and for the adaptive lead.
 const MAX_LEAD_MS: u32 = 500;
 /// Minimum time between adaptive lead increases.
-const RAISE_COOLDOWN_MS: u64 = 1000;
+const RAISE_COOLDOWN: Duration = Duration::from_secs(1);
 /// Drained-read score at which the adaptive lead grows.
 const DRAIN_SCORE_RAISE: u32 = 8;
 
@@ -467,9 +467,8 @@ struct Tuning {
     adaptive: bool,
     /// Current look-ahead; starts at `lead_ms` and grows up to `MAX_LEAD_MS`.
     current_lead_ms: AtomicU32,
-    /// Milliseconds since `started` of the last adaptive increase (0 = none yet).
-    last_raise_ms: AtomicU64,
-    started: Instant,
+    /// Serializes lead changes across voices. Workers only read the atomic lead.
+    last_raise: Mutex<Option<Instant>>,
     hold: Duration,
     refill: bool,
 }
@@ -481,19 +480,19 @@ impl Tuning {
 
     /// Restores the configured look-ahead for a new set of shape contexts.
     fn reset_lead(&self) {
+        let mut last_raise = lock(&self.last_raise);
         self.current_lead_ms.store(self.lead_ms, Ordering::Relaxed);
-        self.last_raise_ms.store(0, Ordering::Relaxed);
+        *last_raise = None;
     }
 
     /// Raises the look-ahead after the title drained a ring with no refill.
     /// Returns whether the lead changed.
-    fn note_drained(&self) -> bool {
+    fn note_drained(&self, now: Instant) -> bool {
         if !self.adaptive {
             return false;
         }
-        let now = self.started.elapsed().as_millis() as u64;
-        let last = self.last_raise_ms.load(Ordering::Relaxed);
-        if last != 0 && now.saturating_add(1).saturating_sub(last) < RAISE_COOLDOWN_MS {
+        let mut last_raise = lock(&self.last_raise);
+        if last_raise.is_some_and(|last| now.saturating_duration_since(last) < RAISE_COOLDOWN) {
             return false;
         }
         let current = self.lead_ms();
@@ -501,14 +500,9 @@ impl Tuning {
             return false;
         }
         let next = (current * 3 / 2).min(MAX_LEAD_MS);
-        if self
-            .current_lead_ms
-            .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return false;
-        }
-        self.last_raise_ms.store(now + 1, Ordering::Relaxed);
+        self.current_lead_ms.store(next, Ordering::Relaxed);
+        *last_raise = Some(now);
+        drop(last_raise);
         tracing::info!(
             from_ms = current,
             to_ms = next,
@@ -547,8 +541,7 @@ fn tuning() -> &'static Tuning {
             lead_ms,
             adaptive: !lead_set && enabled("LARP_AUDIO_ADAPTIVE"),
             current_lead_ms: AtomicU32::new(lead_ms),
-            last_raise_ms: AtomicU64::new(0),
-            started: Instant::now(),
+            last_raise: Mutex::new(None),
             hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 50, 1000))),
             refill: enabled("LARP_XMA_REFILL"),
         };
@@ -1031,7 +1024,7 @@ impl Xma {
         );
         taken.drained_streak =
             next_drained_score(taken.drained_streak, counted, blocks > 0);
-        if counted && taken.drained_streak >= DRAIN_SCORE_RAISE && tuning().note_drained() {
+        if counted && taken.drained_streak >= DRAIN_SCORE_RAISE && tuning().note_drained(Instant::now()) {
             taken.drained_streak = 0;
         }
         taken.blocks += blocks as usize;
@@ -1793,8 +1786,7 @@ mod tests {
             lead_ms: 60,
             adaptive: false,
             current_lead_ms: AtomicU32::new(60),
-            last_raise_ms: AtomicU64::new(0),
-            started: Instant::now(),
+            last_raise: Mutex::new(None),
             hold: Duration::from_secs(1),
             refill: true,
         };
@@ -1986,8 +1978,7 @@ mod tests {
             lead_ms: 60,
             adaptive: false,
             current_lead_ms: AtomicU32::new(60),
-            last_raise_ms: AtomicU64::new(0),
-            started: Instant::now(),
+            last_raise: Mutex::new(None),
             hold: Duration::from_secs(60),
             refill: true,
         };
@@ -2050,28 +2041,28 @@ mod tests {
             lead_ms: 60,
             adaptive: true,
             current_lead_ms: AtomicU32::new(60),
-            last_raise_ms: AtomicU64::new(0),
-            started: Instant::now(),
+            last_raise: Mutex::new(None),
             hold: Duration::from_secs(1),
             refill: true,
         };
+        let mut now = Instant::now();
         assert_eq!(tuning.lead_ms(), 60);
-        assert!(tuning.note_drained());
+        assert!(tuning.note_drained(now));
         assert_eq!(tuning.lead_ms(), 90);
         // A second drain inside the cooldown does not raise it again.
-        assert!(!tuning.note_drained());
+        assert!(!tuning.note_drained(now + RAISE_COOLDOWN - Duration::from_millis(1)));
         assert_eq!(tuning.lead_ms(), 90);
         // Simulate the cooldown having passed and walk up to the cap.
         for want in [135, 202, 303, 454, 500] {
-            tuning.last_raise_ms.store(0, Ordering::Relaxed);
-            assert!(tuning.note_drained());
+            now += RAISE_COOLDOWN;
+            assert!(tuning.note_drained(now));
             assert_eq!(tuning.lead_ms(), want);
         }
-        tuning.last_raise_ms.store(0, Ordering::Relaxed);
-        assert!(!tuning.note_drained());
+        assert!(!tuning.note_drained(now + RAISE_COOLDOWN));
         assert_eq!(tuning.lead_ms(), 500);
         tuning.reset_lead();
         assert_eq!(tuning.lead_ms(), 60);
+        assert!(tuning.note_drained(now));
     }
 
     #[test]
@@ -2107,12 +2098,11 @@ mod tests {
             lead_ms: 200,
             adaptive: false,
             current_lead_ms: AtomicU32::new(200),
-            last_raise_ms: AtomicU64::new(0),
-            started: Instant::now(),
+            last_raise: Mutex::new(None),
             hold: Duration::from_secs(1),
             refill: true,
         };
-        assert!(!tuning.note_drained());
+        assert!(!tuning.note_drained(Instant::now()));
         assert_eq!(tuning.lead_ms(), 200);
     }
 }
