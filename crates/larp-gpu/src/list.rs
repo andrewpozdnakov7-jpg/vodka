@@ -414,6 +414,14 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    // The submission order may repeat or reorder lists. Match membership
+    // without scanning all preceding submissions again for every host list.
+    let mut ran_bits: smallvec::SmallVec<[u64; 4]> = smallvec::smallvec![0u64; lists.len().div_ceil(64)];
+    for &index in ran {
+        if let Some(word) = ran_bits.get_mut(index / 64) {
+            *word |= 1 << (index % 64);
+        }
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
@@ -425,7 +433,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if (ran_bits[i / 64] & (1 << (i % 64))) == 0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
