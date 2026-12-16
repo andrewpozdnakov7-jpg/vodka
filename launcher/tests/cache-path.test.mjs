@@ -95,6 +95,48 @@ test('a new data folder reloads settings only after the queued save settles', as
   assert.equal(s.config.paths.dataDir, 'F:/new')
 })
 
+test('data folder reload waits for concurrent settings and bindings saves', async () => {
+  const s = fixture()
+  s.config.paths.dataDir = 'F:/old'
+  s.settingsRequest = 0
+  s.pendingSettingWrites = {}
+  s.refreshSettings = () => { s.savingAtRefresh = s.savingCount }
+  const folderSave = Promise.withResolvers()
+  s.write = folderSave.promise
+  const changing = s.changePath('dataDir', 'F:/new')
+  await tick()
+
+  const settingsSave = Promise.withResolvers(), bindingsSave = Promise.withResolvers()
+  s.savingCount += 2
+  s.settingsQueue = settingsSave.promise.finally(() => { s.savingCount-- })
+  s.bindingsQueue = bindingsSave.promise.finally(() => { s.savingCount-- })
+  const configQueue = s.configQueue
+  let waits = 0
+  s.configQueue = {
+    then(resolve, reject) {
+      // Turn a second await of the settled queue into a deterministic
+      // failure instead of letting it spin and starve the IPC completion.
+      const next = ++waits === 1 ? configQueue : Promise.reject(Error('awaited the settled config queue again'))
+      return next.then(resolve, reject)
+    },
+  }
+  folderSave.resolve()
+  await tick()
+  assert.equal(s.notice, undefined)
+  assert.equal(s.savingAtRefresh, undefined)
+
+  settingsSave.resolve()
+  await tick()
+  assert.equal(s.savingAtRefresh, undefined)
+  bindingsSave.resolve()
+  await tick()
+  assert.equal(s.savingAtRefresh, 0)
+  const check = s.checks.find(item => item.path === 'F:/old')
+  assert.ok(check, 'cache readiness check')
+  check.resolve()
+  assert.equal(await changing, true)
+})
+
 test('Open waits for validation, saving and readiness even when blur finishes before click', async () => {
   for (const earlyClick of [true, false]) {
     const s = fixture(), write = Promise.withResolvers()
