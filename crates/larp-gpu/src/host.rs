@@ -2968,8 +2968,8 @@ const GPU_TWIN_SYNCED: u8 = 3;
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Deferred closes finished since the last frame report: how many, and their
-/// microseconds. With deferral on, they run on the submitting thread.
+/// Deferred closes finished since the last close report: how many, and their
+/// microseconds. Submission and list cleanup can both finish a close.
 static DEFERRED_CLOSE_N: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_CLOSE_US: AtomicU64 = AtomicU64::new(0);
 
@@ -15781,6 +15781,7 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    deferred_close_frames: u64,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -15803,6 +15804,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
+            deferred_close_frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -15927,6 +15929,7 @@ impl Meter {
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
+        self.deferred_close_frames += u64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
@@ -16226,12 +16229,12 @@ impl Meter {
             );
             let closes = DEFERRED_CLOSE_N.swap(0, Ordering::Relaxed);
             let close_us = DEFERRED_CLOSE_US.swap(0, Ordering::Relaxed);
+            let close_frames = std::mem::take(&mut self.deferred_close_frames) as f64;
             if closes > 0 {
                 tracing::info!(
-                    "deferred list closes: {:.1} per frame, {:.2} ms per frame, finished on the submitting thread \
-                     (LARP_DEFER_CLOSE=0 closes on the recording threads instead)",
-                    closes as f64 / frames,
-                    close_us as f64 / 1e3 / frames,
+                    "deferred list closes: {:.1} per frame, {:.2} ms elapsed per frame",
+                    closes as f64 / close_frames,
+                    close_us as f64 / 1e3 / close_frames,
                 );
             }
             crate::cardzones::report();
