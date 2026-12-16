@@ -542,17 +542,10 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 /// D3D12 present even in fixed-multiplier `DLSSGMode::eOn` mode, ignores the
 /// return value, and logs the failure without rate-limiting (unlike
 /// `sl.common`'s `setReflexSyncFG`, which already logs once).
-const WINE_RSYNC_SPAM_MARKERS: [&str; 2] = [
-    "RSYNC: setDynamicMFGParams failed with status",
-    "RSYNC: setReflexTiming failed with status",
+const WINE_RSYNC_SPAM_SUFFIXES: [&str; 2] = [
+    "RSYNC: setDynamicMFGParams failed with status 1",
+    "RSYNC: setReflexTiming failed with status 1",
 ];
-
-/// Returns `true` when `text` is a known Wine/dxvk-nvapi RSYNC per-present
-/// spam line that should be logged once at info/warn level and suppressed
-/// thereafter.
-fn is_wine_rsync_spam(text: &str) -> bool {
-    WINE_RSYNC_SPAM_MARKERS.iter().any(|marker| text.contains(marker))
-}
 
 enum StreamlineLogAction {
     Emit,
@@ -564,10 +557,12 @@ fn classify_streamline_log(
     kind: u32,
     text: &str,
     on_wine: bool,
-    noted: &std::sync::atomic::AtomicBool,
+    noted: &[std::sync::atomic::AtomicBool; WINE_RSYNC_SPAM_SUFFIXES.len()],
 ) -> StreamlineLogAction {
-    if kind == 2 && is_wine_rsync_spam(text) && on_wine {
-        if !noted.swap(true, Relaxed) {
+    if kind == 2 && on_wine
+        && let Some(index) = WINE_RSYNC_SPAM_SUFFIXES.iter().position(|suffix| text.ends_with(suffix))
+    {
+        if !noted[index].swap(true, Relaxed) {
             StreamlineLogAction::EmitOnceSuppressed
         } else {
             StreamlineLogAction::Suppress
@@ -584,8 +579,8 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: Streamline's terminated message, for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
-    static WINE_RSYNC_SPAM_NOTED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    static WINE_RSYNC_SPAM_NOTED: [std::sync::atomic::AtomicBool; WINE_RSYNC_SPAM_SUFFIXES.len()] =
+        [const { std::sync::atomic::AtomicBool::new(false) }; WINE_RSYNC_SPAM_SUFFIXES.len()];
     match classify_streamline_log(kind, text, crate::host::on_wine(), &WINE_RSYNC_SPAM_NOTED) {
         StreamlineLogAction::Suppress => return,
         StreamlineLogAction::EmitOnceSuppressed => {
@@ -1410,15 +1405,18 @@ mod tests {
         use super::{StreamlineLogAction, classify_streamline_log};
 
         let line = "[02-03-32][streamline][error][tid:664][1s:165ms:460us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1";
-        let noted = AtomicBool::new(false);
+        let noted = [const { AtomicBool::new(false) }; 2];
         assert!(matches!(classify_streamline_log(2, line, true, &noted), StreamlineLogAction::EmitOnceSuppressed));
         assert!(matches!(classify_streamline_log(2, line, true, &noted), StreamlineLogAction::Suppress));
         let timing = "rsync.cpp:607[setReflexTiming] RSYNC: setReflexTiming failed with status 1";
+        assert!(matches!(classify_streamline_log(2, timing, true, &noted), StreamlineLogAction::EmitOnceSuppressed));
         assert!(matches!(classify_streamline_log(2, timing, true, &noted), StreamlineLogAction::Suppress));
         // Unrelated errors still emit on Wine; native Windows never suppresses RSYNC errors.
         let other = "generic.cpp:1408[setReflexSyncFG] failed error -3";
         assert!(matches!(classify_streamline_log(2, other, true, &noted), StreamlineLogAction::Emit));
-        let native_noted = AtomicBool::new(false);
+        let other_status = "rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 10";
+        assert!(matches!(classify_streamline_log(2, other_status, true, &noted), StreamlineLogAction::Emit));
+        let native_noted = [const { AtomicBool::new(false) }; 2];
         assert!(matches!(classify_streamline_log(2, line, false, &native_noted), StreamlineLogAction::Emit));
     }
 }
