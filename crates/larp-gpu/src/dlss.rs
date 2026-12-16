@@ -1636,8 +1636,9 @@ impl SrIdle {
 }
 
 // A resident feature needs less spare memory than a speculative creation.
+// A zero DXGI budget gives no usable limit; wait for a later sample.
 fn keep_sr_room(budget: u64, used: u64) -> bool {
-    budget >= 10 << 30 && budget.saturating_sub(used) >= 1 << 30
+    budget == 0 || (budget >= 10 << 30 && budget.saturating_sub(used) >= 1 << 30)
 }
 
 // Tequila 94e3ef8: RR can first succeed well after dispatch one. Prepare
@@ -2081,7 +2082,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let keep = keep_sr_with_rr();
                     if keep != Some(true) && release_idle(&ctx.feature, |idle| {
                         idle.after_rr(dispatch, keep, Instant::now(), &SR_BACKOFF, || {
-                            crate::cardmem::fresh_figures().is_some_and(|m| keep_sr_room(m.budget, m.used))
+                            crate::cardmem::fresh_figures().is_none_or(|m| keep_sr_room(m.budget, m.used))
                         })
                     }) {
                         tracing::info!("DLSS: released idle SR while RR is active");
@@ -2612,6 +2613,8 @@ mod tests {
         use super::{keep_sr_room, prewarm_room};
         let gb = 1u64 << 30;
         let (budget, used) = (101 * gb / 10, 88 * gb / 10);
+        assert!(keep_sr_room(0, used));
+        assert!(!prewarm_room(0, used));
         assert!(keep_sr_room(budget, used));
         assert!(!prewarm_room(budget, used));
         assert!(keep_sr_room(10 * gb, 9 * gb));
