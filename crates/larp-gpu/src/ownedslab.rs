@@ -91,10 +91,10 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
     (end <= HEAP).then_some((at, end))
 }
 
-/// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
+/// Whether one heap of `capacity` bytes may be made for a copy of `size`
+/// bytes, with `live` bytes of copies alive and `kept` bytes of heaps kept.
+fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
+    kept.saturating_add(capacity)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
@@ -153,7 +153,7 @@ impl<H: Clone> Slabs<H> {
         // Release the book before checking the budget. The last placed
         // copy, if any, still keeps its share of the accounting alive.
         out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, HEAP) {
             return out;
         }
         let Some((at, end)) = fit(0, bytes) else { return out };
@@ -229,7 +229,7 @@ fn local_place(size:u64, uploaded:bool) -> Option<(ID3D12Heap,u64,Placed)> {
     let mut bins=BINS.lock().unwrap_or_else(|e|e.into_inner());
     let slot=&mut bins[i];
     if slot.is_none() {
-        if !may_grow(counts.live.load(Relaxed),counts.kept.load(Relaxed),bytes) {
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, capacity) {
             return None;
         }
         let heap=make(false,capacity)?;
@@ -331,6 +331,17 @@ fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_bin_can_grow_when_there_is_no_room_for_a_full_heap() {
+        let (_, bytes, capacity) = partition(LARGEST, false, 52 << 20).unwrap();
+        assert!(may_grow(0, 52 << 20, bytes, capacity));
+        assert!(!may_grow(0, 52 << 20, bytes, HEAP));
+
+        let limit = SLACK + 2 * bytes;
+        assert!(may_grow(0, limit - capacity, bytes, capacity));
+        assert!(!may_grow(0, limit - capacity + 1, bytes, capacity));
+    }
 
     #[test]
     fn bin_capacity_and_class_are_stable() {
