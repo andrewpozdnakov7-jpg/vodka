@@ -285,6 +285,11 @@ fn wheel() -> MutexGuard<'static, Wheel> {
     WHEEL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn clear_wheel_inputs() {
+    *wheel() = Wheel::default();
+    crate::native_actions::clear_wheel();
+}
+
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
 /// and keyboard is on, the window has the focus and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
@@ -2468,8 +2473,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
             super::menumouse::cancel();
         }
         *m = Mouse::default();
-        *wheel() = Wheel::default();
-        crate::native_actions::clear_wheel();
+        clear_wheel_inputs();
         forget_buttons();
         return Some(Sample { pad: PadState::default(), retain_taps: false });
     }
@@ -2492,8 +2496,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let was_ui = UI_WAS_ON.swap(ui != UiMode::None, Relaxed);
     if ui != UiMode::None && !was_ui {
         forget_buttons();
-        *wheel() = Wheel::default();
-        crate::native_actions::clear_wheel();
+        clear_wheel_inputs();
     } else if ui == UiMode::None && was_ui {
         SWALLOWED.store(held_buttons, Relaxed);
         forget_buttons();
@@ -2897,6 +2900,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
         super::menumouse::cancel();
+        clear_wheel_inputs();
     } else if message == wm::WM_SETCURSOR && PAD_CURSOR_HIDDEN.load(Relaxed) {
         // Mouse-generated WM_SETCURSOR has a mouse message in the high word.
         if lparam == wm::HTCLIENT as isize
@@ -2990,7 +2994,6 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         wm::WM_KILLFOCUS => {
             LATCHED.lose_focus();
             crate::mouselook::clear_motion();
-            crate::native_actions::clear_wheel();
         }
         wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT && hides_cursor() => {
             // SAFETY: a plain Win32 call on the window's thread.
@@ -3047,18 +3050,17 @@ mod tests {
         let mut keys = Vec::new();
         let mut held = None;
         for ms in (0..1000).step_by(10) {
-            if let Some(key) = w.poll(ms)
-                && held != Some(key)
-            {
+            let next = w.poll(ms);
+            if let Some(key) = next.filter(|&key| held != Some(key)) {
                 keys.push(key);
             }
-            held = w.poll(ms);
+            held = next;
         }
         keys
     }
 
     #[test]
-    fn a_reversed_wheel_drop_drops_the_presses_of_the_direction_left() {
+    fn reversing_drops_queued_presses_from_the_previous_direction() {
         let mut w = Wheel::default();
         w.scroll(3 * WHEEL_DELTA);
         w.scroll(-WHEEL_DELTA);
