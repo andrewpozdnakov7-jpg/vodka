@@ -72,6 +72,29 @@ function fixture() {
   return Object.assign(state, { type, press, click, input, button, checks, saves, opened, dot, label })
 }
 
+test('a new data folder reloads settings only after the queued save settles', async () => {
+  const s = fixture()
+  s.config.paths.dataDir = 'F:/old'
+  s.settingsRequest = 0
+  s.settingsLoaded = true
+  s.values = { frame_rate: '60' }
+  s.pendingSettingWrites = {}
+  s.refreshSettings = () => {
+    s.refreshed = (s.refreshed ?? 0) + 1
+    s.savingAtRefresh = s.savingCount
+  }
+  const changing = s.changePath('dataDir', 'F:/new')
+  await tick()
+  assert.equal(s.refreshed, 1)
+  assert.equal(s.savingAtRefresh, 0, 'refresh must wait for the save chain')
+  // Readiness revalidates the cache folder through the deferred IPC mock.
+  const check = s.checks.find(item => item.path === 'F:/old')
+  assert.ok(check, 'cache readiness check')
+  check.resolve()
+  await changing
+  assert.equal(s.config.paths.dataDir, 'F:/new')
+})
+
 test('Open waits for validation, saving and readiness even when blur finishes before click', async () => {
   for (const earlyClick of [true, false]) {
     const s = fixture(), write = Promise.withResolvers()

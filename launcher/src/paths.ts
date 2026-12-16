@@ -178,6 +178,11 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     if (edit && (edit !== state.cacheEdit || revision !== state.updateRevision)) return false
 
     if (key === 'dataDir') {
+      // refreshSettings refuses to load while a save is in flight, and the
+      // configQueue chain that ends the save outlives saveConfig()'s promise.
+      // A save queued while this one drains keeps the count above zero, so
+      // wait for the queue as it stands each time it settles.
+      while (state.savingCount > 0) await state.configQueue
       state.settingsRequest++
       state.settingsLoaded = false
       state.values = {}
