@@ -1365,6 +1365,32 @@ mod manifest;
 
 pub use host::compiler_guard::with_offline_shader;
 
+/// App-owned crash reporting. Only the request key identifies work at queue
+/// admission. Blob name, descriptor kind and load/make belong to one attempt.
+pub struct PsoObserver {
+    pub defer: fn(u128) -> bool,
+    pub attempt: fn(u128, bool, &str, &str, &str, &mut dyn FnMut()),
+    pub drained: fn(),
+}
+
+static PSO_OBSERVER: OnceLock<PsoObserver> = OnceLock::new();
+
+pub fn install_pso_observer(observer: PsoObserver) {
+    let _ = PSO_OBSERVER.set(observer);
+}
+
+fn pso_observer() -> Option<&'static PsoObserver> {
+    PSO_OBSERVER.get().filter(|_| crate::vendor::policy().journal_startup_psos && make::lazy_pipelines())
+}
+
+/// Called only after require_gameplay_device selected and published the host.
+pub fn startup_journal_adapter() -> Option<u64> {
+    pso_observer()?;
+    // SAFETY: the initialized gameplay host owns the device.
+    let luid = unsafe { crate::host::host()?.device.GetAdapterLuid() };
+    Some((luid.HighPart as u64) << 32 | u64::from(luid.LowPart))
+}
+
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
@@ -1510,8 +1536,6 @@ pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
     needed
 }
 
-pub(crate) use make::set_glass_safe_device;
-
 /// Whether to omit the glass prepass for this program hash (16 hex digits)
 /// under the same AMD driver policy used during live pipeline creation.
 pub fn left_out_on_amd(hash: &str) -> bool {
@@ -1586,11 +1610,12 @@ pub fn disable_thread_power_throttling() {
 /// Hardware preparation uses the same replacement, native resources, root
 /// signature, guarded driver calls and fallback paths as a gameplay dispatch.
 /// A checked PSO can still fail to persist. Check the writer at the end.
-pub fn prepare_hardware_compute_pipeline(
+pub fn prepare_hardware_compute_pipeline<T>(
     container: Vec<u8>,
     hash: &str,
     translated: Result<larp_shader::emit::HostShader, String>,
-) -> Result<Option<bool>, String> {
+    validate: impl FnOnce(&[u8], &dyn Fn() -> bool) -> T,
+) -> Result<Option<T>, String> {
     use larp_shader::{Container, FourCC, HwStage};
     let (host, replaced) = shader_for_preparation_checked(&container, hash, translated)?;
     // An interface-only replacement may have resolved a non-compute stage.
@@ -1622,10 +1647,13 @@ pub fn prepare_hardware_compute_pipeline(
     if skipped_shader(std::slice::from_ref(&shader)).is_some() {
         return Ok(None);
     }
-    blobs::waits_for_room();
-    // Always validate the payload and try the cached PSO on the live device.
-    // The normal path rebuilds and atomically replaces only the failed entry.
-    Ok(Some(host::HostPipeline::new(&[shader], None, false).is_some()))
+    let dxil = shader.dxil_bytes(false, false).ok_or("prepared compute shader lost its DXIL")?;
+    // The caller records the resolved DXIL before asking the driver to validate
+    // the cached PSO or rebuild a refused entry.
+    Ok(Some(validate(&dxil, &|| {
+        blobs::waits_for_room();
+        host::HostPipeline::new(std::slice::from_ref(&shader), None, false).is_some()
+    })))
 }
 
 fn recorded_pixels(

@@ -3,7 +3,7 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -42,19 +42,21 @@ impl PrepareMode {
         stage: HwStage,
         drawn: bool,
         mesh_support: Option<bool>,
-        check: impl FnOnce() -> bool,
+        check: impl FnOnce() -> PipelineCheck,
     ) -> PipelineCheck {
         if !self.wants_pipeline(stage, drawn) {
             PipelineCheck::NotRequested
         } else if stage == HwStage::Ms && mesh_support == Some(false) {
             PipelineCheck::UnsupportedMesh
         } else {
-            PipelineCheck::Attempted(check())
+            check()
         }
     }
 }
 
-enum PipelineCheck {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PipelineCheck {
+    DeferredAfterCrash(u128),
     NotRequested,
     UnsupportedMesh,
     Attempted(bool),
@@ -371,6 +373,7 @@ struct Stats {
     skipped_reasons: super::Skipped,
     pipelines: usize,
     failed_pipelines: usize,
+    deferred_after_crash: usize,
     unsupported_mesh: usize,
     shader_time: Duration,
     pipeline_time: Duration,
@@ -389,6 +392,7 @@ impl Stats {
             self.skipped_reasons.add(error, hash);
         }
         match check {
+            PipelineCheck::DeferredAfterCrash(_) => self.deferred_after_crash += 1,
             PipelineCheck::Attempted(true) => self.pipelines += 1,
             PipelineCheck::Attempted(false) => self.failed_pipelines += 1,
             PipelineCheck::UnsupportedMesh => self.unsupported_mesh += 1,
@@ -460,15 +464,17 @@ fn scanner_threads(files: usize, workers: usize) -> usize {
 #[cfg(test)]
 fn scan(
     paths: &[PathBuf],
+    cache: Option<&Path>,
     submit: impl FnMut(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()>,
     report: impl FnMut(usize, usize),
 ) -> Result<(usize, Duration)> {
-    scan_with_interval(paths, SCAN_REPORT_INTERVAL, submit, report)
+    scan_with_interval(paths, cache, SCAN_REPORT_INTERVAL, submit, report)
 }
 
 #[cfg(test)]
 fn scan_with_interval(
     paths: &[PathBuf],
+    cache: Option<&Path>,
     report_interval: Duration,
     mut submit: impl FnMut(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()>,
     mut report: impl FnMut(usize, usize),
@@ -476,7 +482,7 @@ fn scan_with_interval(
     let mut hashing = Duration::ZERO;
     let mut seen = HashSet::new();
     let mut last = Instant::now();
-    for (i, entry) in super::input_files(paths).enumerate() {
+    for (i, entry) in super::input_files(paths, cache).enumerate() {
         let files = i + 1;
         let mut tick = |unique| {
             if last.elapsed() >= report_interval {
@@ -512,12 +518,13 @@ fn scan_with_interval(
 
 fn scan_parallel_with_interval(
     paths: &[PathBuf],
+    cache: Option<&Path>,
     max_scanners: usize,
     report_interval: Duration,
     submit: &(impl Fn(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()> + Sync),
     report: &(impl Fn(usize, usize) + Sync),
 ) -> Result<(usize, Duration)> {
-    let mut files: Vec<(PathBuf, u64)> = super::input_files(paths)
+    let mut files: Vec<(PathBuf, u64)> = super::input_files(paths, cache)
         .map(|e| {
             let len = e.metadata().map_or(0, |m| m.len());
             (e.into_path(), len)
@@ -714,6 +721,10 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     larp_hle::settings::prepare_screen_effects(&settings_path(&cfg, &paths));
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
+    let crash_log = cache_dir.join("prep-crashes.log");
+    if pipelines {
+        larp_loader::log_crashes_to(crash_log.clone());
+    }
 
     struct OfflinePreparingGuard;
     impl Drop for OfflinePreparingGuard {
@@ -734,7 +745,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     // Overlap file discovery and replacement loading with D3D12 device
     // initialization (~4.5s on NVIDIA). Progress output waits until the header
     // lines are printed, and any initialization error aborts discovery cleanly.
-    let (hardware_real, threads, compile_cap, start, history, (total, hashing), discovery) =
+    let (hardware_real, threads, compile_cap, start, history, (total, hashing), discovery, journal) =
         std::thread::scope(|scope| -> Result<_> {
             let replace_handle =
                 scope.spawn(|| d3d12x::shader_replace::open().map_err(anyhow::Error::msg));
@@ -743,6 +754,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 let scan_started = Instant::now();
                 let counts = scan_parallel_with_interval(
                     &paths,
+                    Some(&cfg.cache_dir),
                     scan_cap,
                     SCAN_REPORT_INTERVAL,
                     &|bytes, hash, on_wait| {
@@ -778,11 +790,20 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 mode,
                 d3d12x::prepare_host_for_cache,
                 larp_gpu::shader_cache::pipeline_host,
-            );
+            )
+            .and_then(|device| {
+                let journal = device.as_ref().map(|host| {
+                    // SAFETY: the selected validation host owns this device.
+                    let luid = unsafe { host.device.GetAdapterLuid() };
+                    let adapter = (luid.HighPart as u64) << 32 | u64::from(luid.LowPart);
+                    super::journal::Journal::offline(&cache_dir, crate::BUILD_ID, adapter, &crash_log)
+                }).transpose()?;
+                Ok((device, journal))
+            });
             let replace_res = replace_handle
                 .join()
                 .expect("shader replacement loader panicked");
-            let device = match (replace_res, device_res) {
+            let (device, journal) = match (replace_res, device_res) {
                 (Ok(()), Ok(device)) => device,
                 (Err(err), _) | (Ok(()), Err(err)) => {
                     queue.abort();
@@ -862,7 +883,8 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                         let shader_time = before.elapsed();
                         let before = Instant::now();
                         let mut check = PipelineCheck::NotRequested;
-                        let failure = if hardware_real
+                        let failure = if let Some(journal) = &journal
+                            && hardware_real
                             && shader.as_ref().map_or(true, |s| s.stage == HwStage::Cs)
                         {
                             // An untranslated container can still have an interface-only
@@ -871,18 +893,20 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                             let name = &hex[..16];
                             let _permit = compile_gate.acquire(&compile_slots);
                             match larp_gpu::pipeline::prepare_hardware_compute_pipeline(
-                                bytes, name, shader,
+                                bytes, name, shader, |dxil, validate| {
+                                    journal.validate(hash, HwStage::Cs, dxil, || PipelineCheck::Attempted(validate()))
+                                },
                             ) {
                                 Ok(result) => {
-                                    if let Some(ok) = result {
-                                        check = PipelineCheck::Attempted(ok);
+                                    if let Some(outcome) = result {
+                                        check = outcome;
                                     }
                                     None
                                 }
                                 Err(err) => Some(err),
                             }
                         } else {
-                            if let Some(device) = &warp {
+                            if let (Some(device), Some(journal)) = (&warp, &journal) {
                                 let hex = hash.to_hex();
                                 let name = &hex[..16];
                                 let used = !drawn.is_empty() && drawn.contains(name);
@@ -897,18 +921,20 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                                     if let Ok(s) = &shader {
                                         check =
                                             mode.check_resolved(s.stage, used, mesh_support, || {
-                                                let result =
-                                                    check_pipeline(device, name, s, &mut stubs);
-                                                #[cfg(feature = "diagnostics")]
-                                                if let Err(error) = &result
-                                                    && rejection_samples.fetch_add(
-                                                        1,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    ) < 4
-                                                {
-                                                    tracing::debug!(container = name, stage = ?s.stage, %error, "shader preparation: pipeline check failed");
-                                                }
-                                                result.is_ok()
+                                                journal.validate(hash, s.stage, &s.dxil, || {
+                                                    let result =
+                                                        check_pipeline(device, name, s, &mut stubs);
+                                                    #[cfg(feature = "diagnostics")]
+                                                    if let Err(error) = &result
+                                                        && rejection_samples.fetch_add(
+                                                            1,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        ) < 4
+                                                    {
+                                                        tracing::debug!(container = name, stage = ?s.stage, %error, "shader preparation: pipeline check failed");
+                                                    }
+                                                    PipelineCheck::Attempted(result.is_ok())
+                                                })
                                             });
                                     }
                                 }
@@ -927,6 +953,10 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                         s.shader_time += shader_time;
                         s.pipeline_time += pipeline_time;
                         s.report_completion(print_status);
+                        drop(s);
+                        if let (Some(journal), PipelineCheck::DeferredAfterCrash(id)) = (&journal, check) {
+                            journal.consume(id);
+                        }
                     }
                 })?;
                 Ok(())
@@ -947,11 +977,17 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 history,
                 counts,
                 scan_wall,
+                journal,
             ))
         })?;
     let blocked = Duration::from_micros(blocked_us.load(AtomicOrdering::Relaxed));
 
+    let canaries = drain_canaries(larp_gpu::shader_cache::finish_canaries);
     if total == 0 {
+        if let Some(journal) = journal {
+            journal.finish()?;
+        }
+        canaries?;
         println!("prepared     0/0 shaders (no shader containers found)");
         return Ok(());
     }
@@ -967,6 +1003,12 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         CacheFlushFailures::default()
     };
     let s = stats.into_inner().unwrap();
+    if s.deferred_after_crash != 0 {
+        eprintln!(
+            "Shader preparation: {} pipeline checks deferred after an interrupted run. These may compile during play.",
+            s.deferred_after_crash,
+        );
+    }
     if s.unsupported_mesh != 0 {
         eprintln!(
             "Shader preparation: {} mesh pipeline checks unsupported on this device.",
@@ -1003,7 +1045,18 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     // A usable shader in this process is not a warm entry for the next
     // launch. Finish all work and preserve the summary before failing.
     let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
-    check_cache_publication(failures, blob_errors, |message| eprintln!("{message}"))
+    let cache_result = check_cache_publication(failures, blob_errors, |message| eprintln!("{message}"));
+    if let Some(journal) = journal {
+        journal.finish()?;
+    }
+    canaries?;
+    cache_result
+}
+
+fn drain_canaries(finish: impl FnOnce() -> Result<usize, String>) -> Result<()> {
+    let completed = finish().map_err(anyhow::Error::msg)?;
+    println!("canaries     {completed} checked");
+    Ok(())
 }
 
 fn check_cache_publication(
@@ -1036,6 +1089,14 @@ fn check_cache_publication(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_canary_drain_accepts_short_runs_and_propagates_failure() {
+        for n in [0, 1, 7, 8] {
+            drain_canaries(|| Ok(n)).unwrap();
+        }
+        assert!(drain_canaries(|| Err("incomplete".into())).is_err());
+    }
 
     #[test]
     fn fast_requires_hardware_settings_without_creating_a_pipeline_device() {
@@ -1313,11 +1374,16 @@ mod tests {
     fn pipeline_counts_separate_failures_from_skips() {
         use PipelineCheck::*;
         let mut s = Stats::default();
-        for check in [NotRequested, Attempted(false), Attempted(true), UnsupportedMesh, Attempted(true)] {
+        for check in [NotRequested, Attempted(false), Attempted(true), UnsupportedMesh,
+            Attempted(true), DeferredAfterCrash(42)] {
             s.record(None, check);
         }
         assert_eq!((s.pipelines, s.failed_pipelines, s.skipped), (2, 1, 0));
-        assert_eq!((s.done, s.unsupported_mesh), (5, 1));
+        assert_eq!((s.done, s.unsupported_mesh, s.deferred_after_crash), (6, 1, 1));
+        s.total = Some(6);
+        let mut progress = Vec::new();
+        s.report_completion(|line| progress.push(line));
+        assert_eq!(progress, ["PROGRESS 6/6"]);
     }
 
     #[test]
@@ -1335,10 +1401,10 @@ mod tests {
     fn supported_or_unknown_mesh_and_non_mesh_stages_still_reach_the_driver() {
         let mut s = Stats::default();
         for stage in [HwStage::Cs, HwStage::Ps, HwStage::Vs] {
-            s.record(None, PrepareMode::Full.check_resolved(stage, false, Some(false), || true));
+            s.record(None, PrepareMode::Full.check_resolved(stage, false, Some(false), || PipelineCheck::Attempted(true)));
         }
-        s.record(None, PrepareMode::Full.check_resolved(HwStage::Ms, false, Some(true), || true));
-        s.record(None, PrepareMode::Full.check_resolved(HwStage::Ms, false, None, || false));
+        s.record(None, PrepareMode::Full.check_resolved(HwStage::Ms, false, Some(true), || PipelineCheck::Attempted(true)));
+        s.record(None, PrepareMode::Full.check_resolved(HwStage::Ms, false, None, || PipelineCheck::Attempted(false)));
         assert_eq!((s.pipelines, s.failed_pipelines, s.unsupported_mesh, s.skipped), (4, 1, 0, 0));
     }
 
@@ -1412,6 +1478,7 @@ mod tests {
             let mut ids = Vec::new();
             let result = scan(
                 std::slice::from_ref(&path),
+                None,
                 |bytes, _, _| {
                     ids.push(bytes[4]);
                     anyhow::bail!("queue closed")
@@ -1444,6 +1511,7 @@ mod tests {
         let mut prepared = Vec::new();
         let (n, _) = scan(
             &paths,
+            None,
             |bytes, _, _| {
                 prepared.push(bytes);
                 Ok(())
@@ -1475,6 +1543,7 @@ mod tests {
         assert_eq!(
             scan(
                 &paths,
+                None,
                 |bytes, _, _| {
                     prepared.push(bytes);
                     Ok(())
@@ -1493,8 +1562,48 @@ mod tests {
     }
 
     #[test]
+    fn discovery_prunes_only_canonical_nested_output_per_input() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("prep-scan-{}-{nonce}", std::process::id()));
+        let input = root.join("input");
+        let cache = input.join("portable/CachE");
+        let shaders = cache.join("shaders/ab");
+        let sibling = cache.join("pipelines");
+        let prefix = input.join("portable/cache-old");
+        let same_name = input.join("elsewhere/CachE");
+        for dir in [&shaders, &sibling, &prefix, &same_name] {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(prefix.join("a"), dxbc_fixture(1))?;
+        std::fs::write(same_name.join("b"), dxbc_fixture(2))?;
+        let counts = |roots: &[PathBuf], output: &Path| {
+            let mut files = 0;
+            let mut ids = Vec::new();
+            let (unique, _) = scan_with_interval(roots, Some(output), Duration::ZERO,
+                |data, _, _| { ids.push(data[4]); Ok(()) }, |n, _| files = n).unwrap();
+            ids.sort_unstable();
+            (files, unique, ids)
+        };
+        for (mode, id) in [(PrepareMode::Fast, 3), (PrepareMode::Full, 4)] {
+            for pass in 0..2 {
+                assert_eq!(counts(std::slice::from_ref(&input), &cache), (2, 2, vec![1, 2]));
+                std::fs::write(shaders.join(format!("{mode:?}-{pass}")), dxbc_fixture(id))?;
+                std::fs::write(sibling.join("extra"), dxbc_fixture(5))?;
+            }
+        }
+        assert_eq!(counts(std::slice::from_ref(&cache), &cache), (5, 3, vec![3, 4, 5]));
+        assert_eq!(counts(&[input.clone(), shaders.clone(), sibling.join("extra")], &cache),
+            (7, 5, vec![1, 2, 3, 4, 5]));
+        assert_eq!(counts(&[root.join("missing"), input.clone()], &root.join("absent")),
+            (7, 5, vec![1, 2, 3, 4, 5]));
+        #[cfg(windows)]
+        assert_eq!(counts(std::slice::from_ref(&input), &input.join("PORTABLE/cache")), (2, 2, vec![1, 2]));
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn empty_scan_ends_immediately() {
-        let (count, _) = scan(&[], |_, _, _| unreachable!(), |_, _| unreachable!()).unwrap();
+        let (count, _) = scan(&[], None, |_, _, _| unreachable!(), |_, _| unreachable!()).unwrap();
         assert_eq!(count, 0);
     }
 
@@ -1734,6 +1843,7 @@ mod tests {
                     });
                     let result = scan_with_interval(
                         std::slice::from_ref(path),
+                        None,
                         Duration::from_millis(10),
                         |bytes, hash, on_wait| {
                             submitted += 1;
@@ -1872,6 +1982,7 @@ mod tests {
                 let mut reporter = ScanReporter::new(|line| lock(reports).push(line));
                 scan_with_interval(
                     std::slice::from_ref(path),
+                    None,
                     Duration::ZERO,
                     |bytes, hash, on_wait| {
                         let n = submitted.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1987,6 +2098,7 @@ mod tests {
         let submitted = Mutex::new(HashSet::new());
         let (unique, _) = scan_parallel_with_interval(
             &paths,
+            None,
             4,
             Duration::from_millis(1),
             &|bytes, hash, _| {
@@ -2002,6 +2114,7 @@ mod tests {
 
         let err = scan_parallel_with_interval(
             &paths,
+            None,
             4,
             Duration::from_secs(60),
             &|_, _, _| anyhow::bail!("worker stopped"),
