@@ -183,8 +183,8 @@ struct Params {
     _pad: u32,
 }
 
-const PARAM_CONSTANTS: u32 = (size_of::<Params>() / 4) as u32;
-const _: () = assert!(PARAM_CONSTANTS == 4);
+const CONSTANTS: u32 = (size_of::<Params>() / 4) as u32;
+const _: () = assert!(CONSTANTS == 4);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -211,7 +211,6 @@ struct NisConfig {
 
 const NIS_CONSTANTS: u32 = (size_of::<NisConfig>() / 4) as u32;
 const _: () = assert!(NIS_CONSTANTS == 28);
-const ROOT_CONSTANTS: u32 = NIS_CONSTANTS;
 
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
 const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
@@ -479,7 +478,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
 #endif
 "#;
 
-/// The HLSL compute shader source for `mode`, `hdr`, and optional tiled RCAS.
+/// The HLSL compute shader source for `mode` (RCAS, CAS or NIS), `hdr` (linear HDR
+/// or SDR), and optional groupshared 10x10-tile linear HDR RCAS (`tile_opt_in`).
+/// Only `(Mode::Rcas, true)` enables the tiled path; SDR RCAS and CAS always
+/// emit the direct shader unchanged.
 fn source(mode: Mode, hdr: bool, tile_opt_in: bool) -> String {
     if mode == Mode::Nis {
         let options = format!(
@@ -509,6 +511,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
+    nis_root: OnceLock<windows::core::Result<ID3D12RootSignature>>,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 6],
     copy: Mutex<Option<(ID3D12Resource, [bool; 3])>>,
 }
@@ -529,8 +532,7 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    fn root_blob(nis: bool) -> windows::core::Result<windows::Win32::Graphics::Direct3D::ID3DBlob> {
         let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: 1,
@@ -541,7 +543,7 @@ impl Pass {
         // t0, then u0.
         let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
         let params = [
-            crate::host::root_param_constants(0, ROOT_CONSTANTS),
+            crate::host::root_param_constants(0, if nis { NIS_CONSTANTS } else { CONSTANTS }),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -568,16 +570,21 @@ impl Pass {
         let desc = D3D12_ROOT_SIGNATURE_DESC {
             NumParameters: params.len() as u32,
             pParameters: params.as_ptr(),
-            NumStaticSamplers: 1,
-            pStaticSamplers: &sampler,
+            NumStaticSamplers: u32::from(nis),
+            pStaticSamplers: if nis { &sampler } else { std::ptr::null() },
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
-        // SAFETY: the description points at the live parameters and ranges;
-        // the blob's bytes are used before it is dropped; plain heap creation.
+        // SAFETY: the description points at the live parameters and ranges.
+        let mut blob = None;
+        unsafe { D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)? };
+        blob.ok_or_else(windows::core::Error::empty)
+    }
+
+    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let blob = Self::root_blob(false)?;
+        // SAFETY: the serialized signature stays live while the device reads it.
         unsafe {
-            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
-            let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -595,6 +602,7 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
+                nis_root: OnceLock::new(),
                 pipelines: [
                     OnceLock::new(),
                     OnceLock::new(),
@@ -606,6 +614,17 @@ impl Pass {
                 copy: Mutex::new(None),
             })
         }
+    }
+
+    fn nis_root(&self, device: &ID3D12Device) -> windows::core::Result<&ID3D12RootSignature> {
+        self.nis_root.get_or_init(|| {
+            let blob = Self::root_blob(true)?;
+            // SAFETY: the serialized signature stays live while the device reads it.
+            unsafe {
+                let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                device.CreateRootSignature(0, bytes)
+            }
+        }).as_ref().map_err(Clone::clone)
     }
 
     /// The pipeline for `(mode, hdr)`.
@@ -632,7 +651,8 @@ impl Pass {
     ) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let code = crate::host::compile(&source(mode, hdr, tile_opt_in), s!("main"), s!("cs_5_1"))?;
-        let pipeline = self.pipeline_from_code(device, &code)?;
+        let root = if mode == Mode::Nis { self.nis_root(device)? } else { &self.root };
+        let pipeline = Self::pipeline_with_root(device, root, &code)?;
         #[cfg(feature = "replay")]
         if mode == Mode::Rcas && hdr && !tile_opt_in {
             replay::remember_pipeline(&self.signature, &code);
@@ -640,16 +660,24 @@ impl Pass {
         Ok(pipeline)
     }
 
-    #[inline]
+    #[cfg(feature = "replay")]
     fn pipeline_from_code(
         &self,
         device: &ID3D12Device,
         code: &[u8],
     ) -> windows::core::Result<ID3D12PipelineState> {
+        Self::pipeline_with_root(device, &self.root, code)
+    }
+
+    fn pipeline_with_root(
+        device: &ID3D12Device,
+        root: &ID3D12RootSignature,
+        code: &[u8],
+    ) -> windows::core::Result<ID3D12PipelineState> {
         // SAFETY: the description points at the live code and root signature.
         unsafe {
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&self.root),
+                pRootSignature: std::mem::transmute_copy(root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                 ..Default::default()
             })
@@ -793,6 +821,12 @@ pub(crate) fn record_from(
     let desc = unsafe { output.GetDesc() };
     let (width, height) = (desc.Width as u32, desc.Height);
     let params = Params { width, height, strength, _pad: 0 };
+    let nis = if mode == Mode::Nis {
+        let Ok(root) = pass.nis_root(&host.device) else { return };
+        Some((root, nis_config(strength, width, height, hdr)))
+    } else {
+        None
+    };
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     #[cfg(feature = "replay")]
     let live = if mode == Mode::Rcas && hdr && !rcas_tile_enabled() {
@@ -826,7 +860,6 @@ pub(crate) fn record_from(
         if let Some((_, label)) = live {
             crate::cardzones::own(list, label);
         }
-        let nis = (mode == Mode::Nis).then(|| nis_config(strength, width, height, hdr));
         pass.dispatch(
             &host.device, l, pipeline, src, output, desc.Format, slot, &params, nis.as_ref(),
             #[cfg(feature = "replay")]
@@ -863,7 +896,7 @@ impl Pass {
         format: DXGI_FORMAT,
         slot: u32,
         params: &Params,
-        nis: Option<&NisConfig>,
+        nis: Option<&(&ID3D12RootSignature, NisConfig)>,
         #[cfg(feature = "replay")] timestamps: Option<&ID3D12QueryHeap>,
     ) {
         let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -891,13 +924,15 @@ impl Pass {
             device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
             crate::shows::wrote(cpu(1), Some(output), "as sharpener's view of the upscaled picture");
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
-            list.SetComputeRootSignature(&self.root);
+            list.SetComputeRootSignature(nis.map_or(&self.root, |(root, _)| *root));
             list.SetPipelineState(pipeline);
-            if let Some(config) = nis {
+            let group_dim = if let Some((_, config)) = nis {
                 list.SetComputeRoot32BitConstants(0, NIS_CONSTANTS, std::ptr::from_ref(config).cast(), 0);
+                NIS_BLOCK
             } else {
-                list.SetComputeRoot32BitConstants(0, PARAM_CONSTANTS, std::ptr::from_ref(params).cast(), 0);
-            }
+                list.SetComputeRoot32BitConstants(0, CONSTANTS, std::ptr::from_ref(params).cast(), 0);
+                GROUP_DIM
+            };
             list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE {
                 ptr: self.gpu + u64::from(slot * self.step),
             });
@@ -905,7 +940,6 @@ impl Pass {
             if let Some(heap) = timestamps {
                 list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             }
-            let group_dim = if nis.is_some() { NIS_BLOCK } else { GROUP_DIM };
             list.Dispatch(params.width.div_ceil(group_dim), params.height.div_ceil(group_dim), 1);
             #[cfg(feature = "replay")]
             if let Some(heap) = timestamps {
@@ -1562,7 +1596,7 @@ mod tests {
             let mut ran_hdr_f16 = false;
 
             for (case_i, c) in cases.iter().enumerate() {
-                if !usable(&device, c.format) {
+                if !usable(&device, c.format, Mode::Rcas) {
                     continue;
                 }
                 if c.format == DXGI_FORMAT_R32G32B32A32_FLOAT {
@@ -1653,7 +1687,7 @@ mod tests {
                 let (pso_a, pso_b) = if c.hdr { (&pso_hdr_ref, &pso_hdr_tiled) } else { (&pso_sdr_ref, &pso_sdr_opt) };
                 list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
                 list.SetComputeRootSignature(&pass.root);
-                list.SetComputeRoot32BitConstants(0, PARAM_CONSTANTS, (&raw const params).cast(), 0);
+                list.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const params).cast(), 0);
 
                 list.SetPipelineState(pso_a);
                 list.SetComputeRootDescriptorTable(1, gpu(0));

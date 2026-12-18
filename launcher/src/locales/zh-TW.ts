@@ -1131,6 +1131,7 @@ export default {
   "Quick graphics settings": "快捷圖形設定",
   "Quick settings": "快捷設定",
   "RCAS reduces halos. CAS brings out fine detail.": "RCAS 可減少邊緣光暈，CAS 可突顯細節。",
+  "NIS is the default DLSS sharpener and can emphasize bright-edge halos and bloom. RCAS is more restrained; CAS brings out fine detail.": "NIS 是 DLSS 的預設銳化濾鏡，可能會強化亮部邊緣的光暈及泛光效果。RCAS 較為柔和，CAS 則凸顯細節。",
   "RMB": "滑鼠右鍵",
   "RS Down": "右搖桿向下",
   "RS Left": "右搖桿向左",

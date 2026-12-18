@@ -997,6 +997,7 @@ export default {
   "Quick graphics settings": "Grafik-Schnelleinstellungen",
   "Quick settings": "Schnelleinstellungen",
   "RCAS reduces halos. CAS brings out fine detail.": "RCAS reduziert helle Säume. CAS hebt feine Details hervor.",
+  "NIS is the default DLSS sharpener and can emphasize bright-edge halos and bloom. RCAS is more restrained; CAS brings out fine detail.": "NIS ist der Standard-Schärfefilter für DLSS und kann helle Kantensäume und Bloom verstärken. RCAS wirkt zurückhaltender; CAS hebt feine Details hervor.",
   "RMB": "RMB",
   "RS Down": "Rechter Stick nach unten",
   "RS Left": "Rechter Stick nach links",

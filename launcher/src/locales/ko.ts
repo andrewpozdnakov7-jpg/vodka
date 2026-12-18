@@ -1118,6 +1118,7 @@ export default {
   "Quick graphics settings": "빠른 그래픽 설정",
   "Quick settings": "빠른 설정",
   "RCAS reduces halos. CAS brings out fine detail.": "RCAS는 윤곽선 주변의 빛 번짐을 줄이고 CAS는 세부 묘사를 선명하게 합니다.",
+  "NIS is the default DLSS sharpener and can emphasize bright-edge halos and bloom. RCAS is more restrained; CAS brings out fine detail.": "NIS는 DLSS의 기본 선명화 필터이며 밝은 가장자리의 빛 번짐과 블룸을 강조할 수 있습니다. RCAS는 효과가 더 절제되어 있으며 CAS는 세부 묘사를 선명하게 합니다.",
   "RMB": "우클릭",
   "RS Down": "우스틱 아래",
   "RS Left": "우스틱 왼쪽",

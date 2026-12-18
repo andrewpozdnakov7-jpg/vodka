@@ -919,6 +919,7 @@ export default {
   "Quick Throw / Detonate": "クイック投擲 / 起爆",
   "Quick graphics settings": "クイックグラフィックス設定",
   "RCAS reduces halos. CAS brings out fine detail.": "RCAS はハローを抑えます。CAS は細部を際立たせます。",
+  "NIS is the default DLSS sharpener and can emphasize bright-edge halos and bloom. RCAS is more restrained; CAS brings out fine detail.": "NIS は DLSS の既定のシャープニングで、明るい輪郭のハローやブルームを強調することがあります。RCAS は控えめで、CAS は細部を際立たせます。",
   "RMB": "右クリック",
   "RS Down": "R スティック下",
   "RS Left": "R スティック左",
